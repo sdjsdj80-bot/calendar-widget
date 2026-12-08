@@ -5617,11 +5617,13 @@ class App(tk.Tk):
             return done_all, [i for i in done_all if str(i.get("done_at") or "")[:10] == today]
         return done_all, []
 
-    def _todo_row(self, item: dict, done: bool, wrap: int, indent: int = 0) -> None:
+    def _todo_row(self, item: dict, done: bool, wrap: int, indent: int = 0, before=None) -> tk.Frame:
         t, f, px = self.t, self.fonts, self.px
         bg = t["panel"]
         row = tk.Frame(self.todo_rows, bg=bg)
-        row.pack(fill="x", pady=px(1), padx=(px(20) * indent, 0))
+        place = {"before": before} if before is not None else {}
+        row.pack(fill="x", pady=px(1), padx=(px(20) * indent, 0), **place)
+        row._todo_args = (item["id"], done, wrap, indent)  # 펼치기 · 접기 때 이 줄만 다시 그려요
         color = todo_hex(item.get("color", "")) or TASK_BLUE
         widgets = [row]
         size = max(14, px(18))
@@ -5642,12 +5644,38 @@ class App(tk.Tk):
         col = tk.Frame(row, bg=bg)
         col.pack(side="left", fill="x", expand=True)
         lines = (item.get("text") or "").splitlines() or [""]
-        lbl = tk.Label(col, text=lines[0], font=f["event_done" if done else "event"], bg=bg,
-                       fg=t["muted"] if done else t["text"], anchor="w", justify="left", wraplength=wrap)
-        lbl.pack(fill="x")
-        widgets += [col, lbl]
-        desc = "\n".join(lines[1:]).strip()
-        if desc:  # 설명은 제목 아래에 작은 검정 글씨로
+        title, desc = lines[0], "\n".join(lines[1:]).strip()
+        title_font = f["event_done" if done else "event"]
+        # 제목이 한 줄을 넘거나 설명이 있으면 '긴 할 일': 처음에는 접어서 제목 한 줄과 날짜만 보여요
+        long_item = bool(desc) or title_font.measure(title) > wrap
+        expanded = long_item and item["id"] in self.__dict__.setdefault("_todo_expanded", set())
+        head = tk.Frame(col, bg=bg)
+        head.pack(fill="x")
+        widgets += [col, head]
+        text_w = wrap
+        if long_item:
+            size_t = max(14, px(16))
+            text_w = max(px(40), wrap - size_t - px(4))
+            toggle = tk.Canvas(head, width=size_t, height=size_t, bg=bg, highlightthickness=0, cursor="hand2")
+            top = max(0, (title_font.metrics("linespace") - size_t) // 2)
+            toggle.pack(side="right", anchor="n", padx=(px(4), 0), pady=(top, 0))
+
+            def draw_toggle(hover: bool = False, cv=toggle, n=size_t, opened=expanded) -> None:
+                cv.delete("all")
+                cv.create_image(n // 2, n // 2, image=self._fold_icon(n, t["text"] if hover else t["muted"], opened, bg))
+
+            draw_toggle()
+            toggle.bind("<Enter>", lambda e, d=draw_toggle: d(True))
+            toggle.bind("<Leave>", lambda e, d=draw_toggle: d(False))
+            toggle.bind("<Button-1>", lambda e, i=item["id"]: self.after_idle(lambda: self._toggle_todo(i)))
+            Tooltip(toggle, "접기" if expanded else "펼치기", self)
+            widgets.append(toggle)
+        shown = title if expanded or not long_item else self.fit(title, title_font, text_w)
+        lbl = tk.Label(head, text=shown, font=title_font, bg=bg, fg=t["muted"] if done else t["text"],
+                       anchor="w", justify="left", wraplength=text_w if expanded or not long_item else 0)
+        lbl.pack(side="left", fill="x", expand=True)
+        widgets.append(lbl)
+        if desc and expanded:  # 설명은 펼쳤을 때 제목 아래에 작은 검정 글씨로
             note = tk.Label(col, text=desc, font=f["small"], bg=bg, fg=t["muted"] if done else t["text"],
                             anchor="w", justify="left", wraplength=wrap)
             note.pack(fill="x", pady=(px(1), 0))
@@ -5666,12 +5694,85 @@ class App(tk.Tk):
             w.bind("<Button-3>", lambda e, i=item["id"]: self._todo_menu(e, i, done))
         if not done:
             lbl.bind("<Double-Button-1>", lambda e, it=item: self.open_todo(it))
+        return row
+
+    def _toggle_todo(self, item_id: str) -> None:
+        """긴 할 일을 펼치거나 접어요. 그 줄만 다시 그려서 목록의 스크롤 위치가 그대로예요."""
+        opened = self.__dict__.setdefault("_todo_expanded", set())
+        if item_id in opened:
+            opened.discard(item_id)
+        else:
+            opened.add(item_id)
+        item = self.todos.get(item_id)
+        if not hasattr(self, "todo_rows") or not self.todo_rows.winfo_exists():
+            return
+        for row in self.todo_rows.winfo_children():
+            args = getattr(row, "_todo_args", None)
+            if args and args[0] == item_id and item is not None:
+                self._hold_todo_scroll()
+                new = self._todo_row(item, args[1], args[2], args[3], before=row)
+                row.destroy()
+                self._wheel_tree(new)
+                return
+        self.render_todos()
+
+    def _fold_icon(self, size: int, color: str, opened: bool, bg: str) -> tk.PhotoImage:
+        """펼치기(▸) · 접기(▾) 삼각형. 4배로 계산해 줄여서 가장자리가 부드러워요."""
+        key = ("fold", size, color, opened, bg)
+        cache = self.__dict__.setdefault("_task_icons", {})
+        if key in cache:
+            return cache[key]
+        ss = 4
+        n = size * ss
+        tri = [(0.24, 0.36), (0.76, 0.36), (0.5, 0.68)] if opened else [(0.36, 0.24), (0.68, 0.5), (0.36, 0.76)]
+        (x1, y1), (x2, y2), (x3, y3) = [(x * n, y * n) for x, y in tri]
+
+        def inside(x: float, y: float) -> bool:
+            d1 = (x - x2) * (y1 - y2) - (x1 - x2) * (y - y2)
+            d2 = (x - x3) * (y2 - y3) - (x2 - x3) * (y - y3)
+            d3 = (x - x1) * (y3 - y1) - (x3 - x1) * (y - y1)
+            return not ((d1 < 0 or d2 < 0 or d3 < 0) and (d1 > 0 or d2 > 0 or d3 > 0))
+
+        fg, back = hex_rgb(color), hex_rgb(bg)
+        rows = []
+        for py in range(size):
+            row = []
+            for px_ in range(size):
+                hits = sum(inside(px_ * ss + sx + 0.5, py * ss + sy + 0.5) for sy in range(ss) for sx in range(ss))
+                a = hits / (ss * ss)
+                row.append("#%02x%02x%02x" % tuple(round(b + (c - b) * a) for c, b in zip(fg, back)))
+            rows.append("{" + " ".join(row) + "}")
+        img = tk.PhotoImage(master=self, width=size, height=size)
+        img.put(" ".join(rows))
+        cache[key] = img
+        return img
+
+    def _wheel_tree(self, w: tk.Widget) -> None:
+        """그 안의 모든 칸에서 마우스 휠로 할 일 목록을 내려 볼 수 있게 해요."""
+        self._wheel_scrolls_todo(w)
+        for child in w.winfo_children():
+            self._wheel_tree(child)
+
+    def _hold_todo_scroll(self) -> None:
+        """할 일 줄을 다시 그리는 동안 목록 높이가 잠깐 줄어도 보던 위치가 위로 튀지 않게 해요."""
+        if not getattr(self, "_todo_scroll_held", False):
+            self._todo_scroll_held = True
+            self.todo_cv.configure(confine=False)
+            self.after_idle(self._release_todo_scroll)
+
+    def _release_todo_scroll(self) -> None:
+        self._todo_scroll_held = False
+        if not hasattr(self, "todo_cv") or not self.todo_cv.winfo_exists():
+            return
+        self.todo_rows.update_idletasks()  # 줄 크기 계산이 다 끝난 뒤에
+        self.todo_cv.configure(confine=True)  # 다시 목록 범위 안으로 (짧아졌으면 그만큼만 내려와요)
 
     def render_todos(self) -> None:
         if not self.cfg["show_timeline"] or not hasattr(self, "todo_rows") or not self.todo_rows.winfo_exists():
             return
         t, f, px = self.t, self.fonts, self.px
         bg = t["panel"]
+        self._hold_todo_scroll()  # 다시 그려도 보던 위치 그대로
         for w in self.todo_rows.winfo_children():
             w.destroy()
         items = self.todos.open_items()
@@ -5703,10 +5804,7 @@ class App(tk.Tk):
         self._render_todo_sync_status()
         self.render_chips()
         self.render_side()
-        for w in [self.todo_rows] + list(self.todo_rows.winfo_children()):
-            for child in [w] + list(w.winfo_children()):
-                for grand in [child] + list(child.winfo_children()):
-                    self._wheel_scrolls_todo(grand)
+        self._wheel_tree(self.todo_rows)
 
     # ── 사용자 동작 ──
     def select_date(self, d: date) -> None:
@@ -9799,7 +9897,8 @@ class SummaryWindow(_Floating):
             box.bind("<Button-1>", lambda e, i=item["id"]: app.complete_todo(i))
             col = tk.Frame(row, bg=t["panel"])
             col.pack(side="left", fill="x", expand=True)
-            self.label(col, item["text"], "big_text", t["text"], wrap=px(320))
+            self.label(col, (item.get("text") or "").splitlines()[0] if item.get("text") else "", "big_text",
+                       t["text"], wrap=px(320))
             due = todo_due_label(item, app.today)
             if due:
                 self.label(col, due[0], "sub", {"late": t["sun"], "soon": SOON_ORANGE}.get(due[1], t["muted"]))
