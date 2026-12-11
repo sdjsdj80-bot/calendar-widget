@@ -22,6 +22,7 @@ from collections import Counter
 import ctypes
 import hashlib
 import html
+import io
 import json
 import os
 import queue
@@ -3759,6 +3760,7 @@ class App(tk.Tk):
         self.after(120, self._poll_results)
         self.after(30_000, self._minute_tick)
         self.after(4_000, self._notify_tick)
+        self.after(60_000, cleanup_pasted)
         self._configure_service()
         self._load_cache()  # 지난번에 받아 둔 일정을 먼저 보여 주고, 뒤에서 새로 받아요
         self.ensure_data(force=True)
@@ -7376,7 +7378,7 @@ class AttachMixin:
         attach = ttk.Frame(self.frame)
         self.attach_btn = ttk.Button(attach, text="파일 넣기…", command=self._pick_files)
         self.attach_btn.pack(side="left")
-        self.attach_hint = ttk.Label(attach, text="설명 칸으로 이미지 · PDF 같은 파일을 끌어다 놓아도 돼요",
+        self.attach_hint = ttk.Label(attach, text="설명 칸에 파일을 끌어다 놓거나, 그림을 Ctrl+V로 붙여요",
                                      foreground=HINT_GRAY, font=self.app.fonts["small"])
         self.attach_hint.pack(side="left", padx=(px(8), 0))
         self.field("첨부", attach, stretch=False)
@@ -7386,7 +7388,52 @@ class AttachMixin:
         self.attachments, self.new_files = [], []
         self.attach_enabled, self.attach_note = True, ""
         if not enable_file_drop(drop_widget, self._add_files):
-            self.attach_hint.config(text="이미지 · PDF 같은 파일을 붙여요")
+            self.attach_hint.config(text="캡처한 그림은 설명 칸에서 Ctrl+V로 붙여요")
+        # 화면 캡처 · 복사한 그림 · 탐색기에서 복사한 파일은 Ctrl+V로 첨부돼요 (설명 칸 · 제목 칸)
+        for w in (drop_widget, getattr(self, "title_e", None)):
+            if w is not None:
+                w.bind("<<Paste>>", self._paste)
+
+    def _paste(self, _e=None):
+        """Ctrl+V: 클립보드에 글이 있으면 그대로 글을 붙이고, 그림이나 복사한 파일이면 첨부로 넣어요."""
+        kind, data = read_clipboard(self)
+        if kind == "image":
+            if not self.attach_enabled:
+                self.say(self.attach_note or "여기에는 그림을 붙일 수 없어요.", error=True)
+                return "break"
+            try:
+                path = save_clipboard_image(data)
+            except Exception as exc:
+                log_error(f"붙여넣은 그림을 저장하지 못함: {exc!r}")
+                self.say("그림을 붙이지 못했어요. 다시 복사해서 붙여 보세요.", error=True)
+                return "break"
+            self._add_files([path])
+            self.say("그림을 붙였어요. 저장하면 첨부로 올라가요.")
+            return "break"
+        if kind == "files":
+            before = len(self.new_files)
+            self._add_files(data)
+            if self.attach_enabled and len(self.new_files) > before:
+                self.say(f"복사한 파일 {len(self.new_files) - before}개를 붙였어요. 저장하면 첨부로 올라가요.")
+            return "break"
+        return None  # 글은 원래대로 붙여요
+
+    def _thumb(self, path: str):
+        """그림 파일이면 첨부 목록에 보일 작은 미리보기 (그림이 아니거나 못 읽으면 None)"""
+        cache = self.__dict__.setdefault("_thumbs", {})
+        if path not in cache:
+            cache[path] = None
+            if path.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp")):
+                try:
+                    from PIL import Image
+                    with Image.open(path) as im:
+                        im.thumbnail((self.app.px(120), self.app.px(68)))
+                        buf = io.BytesIO()
+                        im.convert("RGBA").save(buf, "PNG")
+                    cache[path] = tk.PhotoImage(master=self, data=base64.b64encode(buf.getvalue()).decode("ascii"))
+                except Exception:
+                    cache[path] = None
+        return cache[path]
 
     def _pick_files(self) -> None:
         from tkinter import filedialog
@@ -7408,14 +7455,24 @@ class AttachMixin:
         self._render_attachments()
 
     def _render_attachments(self) -> None:
+        px = self.app.px
         for w in self.attach_list.winfo_children():
             w.destroy()
-        rows = [(a.get("title") or "파일", self.attachments, a) for a in self.attachments] + \
-               [(os.path.basename(p) + "  (저장할 때 올려요)", self.new_files, p) for p in self.new_files]
-        for text, bucket, ref in rows:
+        rows = [(a.get("title") or "파일", "", self.attachments, a) for a in self.attachments] + \
+               [(os.path.basename(p), "저장할 때 올려요", self.new_files, p) for p in self.new_files]
+        for text, note, bucket, ref in rows:
             row = ttk.Frame(self.attach_list)
-            row.pack(anchor="w")
-            ttk.Label(row, text="• " + (text if len(text) <= 44 else text[:43] + "…")).pack(side="left")
+            row.pack(anchor="w", pady=(px(2), 0))
+            thumb = self._thumb(ref) if bucket is self.new_files else None
+            if thumb is not None:  # 붙인 그림은 작은 미리보기로 (누르면 크게 열려요)
+                pic = ttk.Label(row, image=thumb, cursor="hand2")
+                pic.pack(side="left", padx=(0, px(6)))
+                pic.bind("<Button-1>", lambda e, f=ref: open_local_file(f))
+            ttk.Label(row, text=("" if thumb is not None else "• ") +
+                      (text if len(text) <= 40 else text[:39] + "…")).pack(side="left")
+            if note:
+                ttk.Label(row, text=note, foreground=HINT_GRAY, font=self.app.fonts["small"]).pack(
+                    side="left", padx=(px(6), 0))
             if bucket is self.attachments and ref.get("fileUrl"):
                 opener = ttk.Label(row, text="열기", foreground=LINK_BLUE, cursor="hand2")
                 opener.pack(side="left", padx=(self.app.px(8), 0))
@@ -7514,20 +7571,7 @@ class AddEventDialog(AttachMixin, _Dialog):
                                                 relief="solid", bd=1, highlightthickness=0, padx=px(4), pady=px(3)))
         self.desc_t.bind("<Return>", self._newline)  # 설명 칸에서는 Enter가 줄바꿈이에요
         self.desc_t.bind("<Tab>", lambda e: (e.widget.tk_focusNext().focus_set(), "break")[1])
-        attach = ttk.Frame(self.frame)
-        self.attach_btn = ttk.Button(attach, text="파일 넣기…", command=self._pick_files)
-        self.attach_btn.pack(side="left")
-        self.attach_hint = ttk.Label(attach, text="설명 칸으로 이미지 · PDF 같은 파일을 끌어다 놓아도 돼요",
-                                     foreground=HINT_GRAY, font=app.fonts["small"])
-        self.attach_hint.pack(side="left", padx=(px(8), 0))
-        self.field("첨부", attach, stretch=False)
-        self.attach_list = ttk.Frame(self.frame)
-        self.attach_list.grid(row=self.row, column=1, columnspan=2, sticky="w")
-        self.row += 1
-        self.attachments, self.new_files = [], []
-        self.attach_enabled, self.attach_note = True, ""
-        if not enable_file_drop(self.desc_t, self._add_files):
-            self.attach_hint.config(text="이미지 · PDF 같은 파일을 일정에 붙여요")
+        self._build_attach_row(self.desc_t)
 
         self.guest_e = self.field("참석자", ttk.Entry(self.frame, width=36))
         self.modify_var = tk.BooleanVar(value=False)
@@ -9001,6 +9045,101 @@ def enable_file_drop(widget, on_files) -> bool:
         return False
 
 
+URL_ONLY = re.compile(r"\s*(?:https?|file)://\S+\s*")
+
+
+def read_clipboard(widget) -> tuple[str, object]:
+    """Ctrl+V 할 때 클립보드의 내용: ("text", 글) · ("image", 그림) · ("files", [경로]) · ("", None).
+    글이 있으면 글이 먼저예요 (엑셀 칸을 복사하면 그림도 함께 들어 있어서요). 주소 한 줄뿐이거나 글이 없을 때만
+    그림(화면 캡처, 브라우저의 '이미지 복사')이나 파일 탐색기에서 복사한 파일이 있는지 봐요."""
+    texty = imagey = True
+    if not IS_WINDOWS:  # X11: 클립보드가 가진 형식을 먼저 봐요
+        try:
+            targets = str(widget.clipboard_get(type="TARGETS")).split()
+        except tk.TclError:
+            targets = []
+        # 그림만 든 클립보드에 글을 달라고 하면 그림 바이트를 '0x89 0x50 …' 글로 줘요
+        texty = not targets or any(t in ("STRING", "UTF8_STRING", "TEXT", "COMPOUND_TEXT") or t.startswith("text/")
+                                   for t in targets)
+        # 그림 형식이 없으면 바깥 도구(xclip)에 묻지 않아요 (위젯이 클립보드 주인이면 서로 기다리다 멈춰요)
+        imagey = not targets or any(t.startswith("image/") for t in targets)
+    text = ""
+    if texty:
+        try:
+            text = widget.clipboard_get()
+        except tk.TclError:
+            text = ""
+    if text.strip() and not URL_ONLY.fullmatch(text):
+        return "text", text
+    if not imagey:
+        return ("text", text) if text else ("", None)
+    try:
+        from PIL import ImageGrab
+        got = ImageGrab.grabclipboard()
+    except Exception as exc:  # 클립보드를 잠깐 다른 프로그램이 쓰고 있거나, 그림 부품이 없을 때
+        log_error(f"클립보드의 그림을 읽지 못함: {exc!r}")
+        got = None
+    if isinstance(got, list):
+        files = [x for x in got if isinstance(x, str) and os.path.isfile(x)]
+        if files:
+            return "files", files
+    elif got is not None:
+        return "image", got
+    return ("text", text) if text else ("", None)
+
+
+def normalize_pasted(img):
+    """붙여넣은 그림을 PNG로 저장하기 좋게 바꿔요. 알파가 모두 0인 그림(일부 프로그램)은 불투명하게 해요."""
+    img.load()
+    if img.mode in ("RGBA", "LA") and img.getchannel("A").getextrema() == (0, 0):
+        return img.convert("RGB")
+    if img.mode not in ("1", "L", "LA", "P", "RGB", "RGBA"):
+        return img.convert("RGBA" if "A" in img.getbands() else "RGB")
+    return img
+
+
+def open_local_file(path: str) -> None:
+    """내 컴퓨터의 파일을 기본 프로그램으로 열어요 (그림이면 사진 보기)."""
+    try:
+        if IS_WINDOWS:
+            os.startfile(path)  # noqa: S606
+        else:
+            webbrowser.open("file://" + os.path.abspath(path))
+    except OSError as exc:
+        log_error(f"파일을 열지 못함: {exc!r}")
+
+
+def pasted_folder() -> str:
+    return os.path.join(HOME, "pasted")
+
+
+def save_clipboard_image(img) -> str:
+    """붙여넣은 그림을 '붙여넣은 그림 2026-12-11 14-30-05.png'로 저장하고 경로를 돌려줘요."""
+    folder = pasted_folder()
+    os.makedirs(folder, exist_ok=True)
+    stamp = datetime.now().strftime("%Y-%m-%d %H-%M-%S")
+    path, n = os.path.join(folder, f"붙여넣은 그림 {stamp}.png"), 2
+    while os.path.exists(path):
+        path, n = os.path.join(folder, f"붙여넣은 그림 {stamp} ({n}).png"), n + 1
+    normalize_pasted(img).save(path, "PNG")
+    return path
+
+
+def cleanup_pasted(days: int = 3) -> None:
+    """올리고 남은 붙여넣은 그림은 며칠 뒤 지워요 (드라이브에는 그대로 있어요)."""
+    folder = pasted_folder()
+    if not os.path.isdir(folder):
+        return
+    limit = time.time() - days * 86400
+    for name in os.listdir(folder):
+        path = os.path.join(folder, name)
+        try:
+            if os.path.isfile(path) and os.path.getmtime(path) < limit:
+                os.remove(path)
+        except OSError:
+            pass
+
+
 class TimeEntry(ttk.Entry):
     """시간을 직접 적는 칸: 9:05, 1505, 오후 3시 5분 … ↑ ↓ 키나 마우스 휠로 5분씩, Page Up/Down으로 1시간씩 바꿔요."""
 
@@ -10007,8 +10146,16 @@ def selftest() -> int:
     except Exception:
         dnd = "no"
     assert split_attachment_block("메모\n\n[첨부 파일]\n• a.pdf\n  https://x") == "메모"
+    try:  # Ctrl+V 그림 붙여넣기 (Pillow)
+        from PIL import Image, ImageGrab
+        assert callable(ImageGrab.grabclipboard)
+        assert normalize_pasted(Image.new("RGBA", (2, 2), (9, 9, 9, 0))).mode == "RGB"
+        paste = "yes"
+    except Exception:
+        paste = "no"
+    assert URL_ONLY.fullmatch("https://example.com/a.png\n") and not URL_ONLY.fullmatch("회의 https://x")
     print(f"selftest ok: version {VERSION}, google login {'on' if GOOGLE_CLIENT_ID else 'off'}, "
-          f"updates {UPDATE_REPO or 'off'}, icon {'yes' if icon else 'no'}, drag-drop {dnd}, "
+          f"updates {UPDATE_REPO or 'off'}, icon {'yes' if icon else 'no'}, drag-drop {dnd}, paste-image {paste}, "
           f"fonts {len([n for n in os.listdir(resource_path('assets', 'fonts')) if n.endswith('.ttf')]) if os.path.isdir(resource_path('assets', 'fonts')) else 0}, "
           f"{'system certificates' if truststore else 'certifi'}")
     return 0

@@ -8,3 +8,4 @@ pypdf>=5.0
 openpyxl>=3.1
 olefile>=0.46
 tkinterdnd2>=0.4
+pillow>=10.0

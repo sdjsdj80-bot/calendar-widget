@@ -34,7 +34,7 @@ if errorlevel 1 goto fail
 
 echo.
 echo  프로그램을 만들고 있어요. 1~2분쯤 걸려요...
-%PY% -m PyInstaller --noconfirm --clean --windowed --name CalendarWidget --icon assets\icon.ico --add-data "assets\icon.ico;assets" --add-data "assets\fonts;assets\fonts" --collect-data tzdata --collect-all tkinterdnd2 calendar_widget.py
+%PY% -m PyInstaller --noconfirm --clean --windowed --name CalendarWidget --icon assets\icon.ico --add-data "assets\icon.ico;assets" --add-data "assets\fonts;assets\fonts" --collect-data tzdata --collect-all tkinterdnd2 --hidden-import PIL.ImageGrab calendar_widget.py
 if errorlevel 1 goto fail
 
 echo.
