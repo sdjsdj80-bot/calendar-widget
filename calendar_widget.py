@@ -69,7 +69,19 @@ except ImportError:
 APP_NAME = "CalendarWidget"
 APP_TITLE = "캘린더 위젯"
 VERSION = getattr(_build, "VERSION", "2.0.0")
-GOOGLE_CLIENT_ID = os.environ.get("CW_GOOGLE_CLIENT_ID") or getattr(_build, "GOOGLE_CLIENT_ID", "")
+
+
+def _built_release_notes() -> str:
+    """GitHub 릴리스에 적은 '바뀐 점'. 설치 파일을 만들 때 base64로 build_info.py에 넣어요(따옴표 · 줄바꿈이 있어도 안전하게)."""
+    raw = getattr(_build, "RELEASE_NOTES_B64", "")
+    try:
+        return base64.b64decode(raw).decode("utf-8", "replace") if raw else ""
+    except ValueError:
+        return ""
+
+
+RELEASE_NOTES = _built_release_notes()
+GOOGLE_CLIENT_ID =os.environ.get("CW_GOOGLE_CLIENT_ID") or getattr(_build, "GOOGLE_CLIENT_ID", "")
 GOOGLE_CLIENT_SECRET = os.environ.get("CW_GOOGLE_CLIENT_SECRET") or getattr(_build, "GOOGLE_CLIENT_SECRET", "")
 BUILT_IN_GOOGLE_CLIENT = bool(GOOGLE_CLIENT_ID)
 
@@ -1761,6 +1773,47 @@ def version_tuple(text: str) -> tuple:
     return tuple(nums + [0] * (3 - len(nums)))
 
 
+MD_LINK = re.compile(r"\[([^\]]+)\]\([^)\s]+\)")
+# 카드에 이미 '이번에 바뀐 점' 제목이 있어서, 글 맨 앞의 이런 제목은 빼요 ('새 기능' 같은 소제목은 그대로)
+NOTES_TITLE = re.compile(r"(이번에\s*)?바뀐\s*(점|것)|변경\s*(사항|내역|내용)|업데이트\s*(내역|내용|사항)|"
+                         r"what'?s\s+(changed|new)|changes|changelog|release\s+notes", re.I)
+
+
+def tidy_release_notes(text: str) -> str:
+    """GitHub 릴리스 글(마크다운)을 위젯 카드에 보일 쉬운 글로 바꿔요: 제목 #, 굵게 **, 링크, 머리표를 정리해요."""
+    out = []
+    for line in str(text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        s = line.rstrip()
+        if re.match(r"\s*\*\*Full Changelog\*\*", s) or re.fullmatch(r"\s*<!--.*-->\s*", s):
+            continue  # GitHub가 자동으로 붙이는 줄
+        s = MD_LINK.sub(r"\1", s)
+        s = re.sub(r"^\s{0,3}#{1,6}\s*", "", s)
+        bullet = re.match(r"^(\s*)[-*+]\s+(?:\[[ xX]\]\s+)?", s)
+        if bullet:
+            s = "  " * (len(bullet.group(1)) // 2) + "• " + s[bullet.end():]
+        s = re.sub(r"\*\*|__|`", "", s)
+        if not any(o.strip() for o in out) and NOTES_TITLE.fullmatch(s.strip().rstrip(":").strip()):
+            continue
+        out.append(s)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
+
+def josa_ro(word: str) -> str:
+    """버전 숫자 뒤의 '로/으로': 0(영) · 3(삼) · 6(육)은 받침이 있어 '으로', 나머지(ㄹ 받침 1 · 7 · 8 포함)는 '로'"""
+    return "으로" if word[-1:] in "036" else "로"
+
+
+def josa_ieyo(word: str) -> str:
+    """버전 숫자 뒤의 '이에요/예요': 받침이 있는 0 · 1 · 3 · 6 · 7 · 8은 '이에요', 2 · 4 · 5 · 9는 '예요'"""
+    return "이에요" if word[-1:] in "013678" else "예요"
+
+
+def clip_lines(text: str, limit: int) -> str:
+    """앞에서 limit줄만 (넘치면 … 를 붙여요)"""
+    lines = text.splitlines()
+    return "\n".join(lines[:limit]) + ("\n…" if len(lines) > limit else "")
+
+
 def update_info_url() -> str:
     custom = os.environ.get("CW_UPDATE_URL")
     if custom:
@@ -1792,7 +1845,8 @@ def check_for_update() -> dict | None:
     base = f"https://github.com/{UPDATE_REPO}/releases"
     return {"version": version, "name": os.path.basename(installer), "sha256": sha,
             "url": str(data.get("url") or f"{base}/download/{tag}/{installer}"),
-            "page": str(data.get("page") or f"{base}/tag/{tag}")}
+            "page": str(data.get("page") or f"{base}/tag/{tag}"),
+            "notes": tidy_release_notes(str(data.get("notes") or ""))}
 
 
 def download_update(info: dict) -> str:
@@ -3706,6 +3760,7 @@ class App(tk.Tk):
     def __init__(self, cfg: dict):
         super().__init__(className=APP_NAME)
         self.cfg = cfg
+        self._had_config = os.path.exists(CONFIG_PATH)  # 처음 설치가 아니라 써 오던 위젯인지 ('바뀐 점'을 보일지)
         if not BUILT_IN_GOOGLE_CLIENT and cfg.get("google_client_id"):
             use_google_client(cfg["google_client_id"], unprotect(cfg.get("google_client_secret", "")))
         self.withdraw()
@@ -3792,6 +3847,7 @@ class App(tk.Tk):
         self.after(30_000, self._minute_tick)
         self.after(4_000, self._notify_tick)
         self.after(60_000, cleanup_pasted)
+        self.after(3_500, self._whats_new)
         self._configure_service()
         self._load_cache()  # 지난번에 받아 둔 일정을 먼저 보여 주고, 뒤에서 새로 받아요
         self.ensure_data(force=True)
@@ -6047,6 +6103,37 @@ class App(tk.Tk):
             self.check_updates()
         self.after(6 * 3600_000, self._update_tick)
 
+    def _whats_new(self) -> None:
+        """업데이트한 뒤 처음 켜졌으면 '이번에 바뀐 점'을 한 번 보여 줘요."""
+        seen = str(self.cfg.get("seen_version") or "")
+        if seen == VERSION:
+            return
+        if seen:
+            updated = version_tuple(VERSION) > version_tuple(seen)
+        else:  # 이 기능이 없던 버전에서 올라왔거나(설정 파일이 있어요), 처음 설치했어요(없어요)
+            updated = self._had_config
+        self.cfg["seen_version"] = VERSION
+        try:
+            save_config(self.cfg)
+        except OSError as exc:
+            log_error(f"설정 저장 실패: {exc}")
+        if not updated:
+            return
+        if not self.show_whats_new():
+            self.show_flash(f"새 버전 {VERSION}{josa_ro(VERSION)} 업데이트했어요")
+
+    def show_whats_new(self, just_updated: bool = True) -> bool:
+        """이번 버전에서 바뀐 점 카드를 띄워요. 적어 둔 글이 없으면 False"""
+        notes = tidy_release_notes(RELEASE_NOTES)
+        if not notes:
+            return False
+        for toast in self.toasts:
+            if isinstance(toast, WhatsNewCard) and toast.winfo_exists():
+                toast.destroy()
+        self.toasts.append(WhatsNewCard(self, VERSION, notes, just_updated))
+        self.restack_toasts()
+        return True
+
     def check_updates(self, manual: bool = False, on_done=None) -> None:
         self.worker.submit(check_for_update, callback=lambda info, err: self._update_checked(info, err, manual, on_done))
 
@@ -7397,9 +7484,13 @@ class SettingsDialog(_Dialog):
 
         self.use(tabs["about"])
         self.section("캘린더 위젯")
-        ttk.Label(self.frame, text=f"지금 쓰는 버전: {VERSION}").grid(row=self.row, column=0, columnspan=3,
-                                                                  sticky="w", pady=(0, px(6)))
+        top = ttk.Frame(self.frame)
+        top.grid(row=self.row, column=0, columnspan=3, sticky="w", pady=(0, px(6)))
         self.row += 1
+        ttk.Label(top, text=f"지금 쓰는 버전: {VERSION}").pack(side="left")
+        if tidy_release_notes(RELEASE_NOTES):
+            ttk.Button(top, text="이번에 바뀐 점", command=lambda: app.show_whats_new(just_updated=False)).pack(
+                side="left", padx=(px(10), 0))
         self.update_cb = None
         if UPDATE_REPO and is_frozen():
             self.update_cb = self.field("업데이트", ttk.Combobox(
@@ -10017,6 +10108,29 @@ class _Floating(tk.Toplevel):
         lbl.pack(fill="x", **pack)
         return lbl
 
+    def notes(self, parent, text: str, font: str, fg: str, wrap: int, **pack) -> tk.Frame:
+        """바뀐 점 글. '• '로 시작하는 줄은 길어서 넘어가도 둘째 줄이 글자 아래에 맞춰 들어가요."""
+        t, px = self.app.t, self.app.px
+        f = self.app.fonts[font]
+        box = tk.Frame(parent, bg=t["panel"])
+        box.pack(fill="x", **pack)
+        for line in text.splitlines():
+            row = tk.Frame(box, bg=t["panel"])
+            row.pack(fill="x")
+            item = re.match(r"^(\s*)• (.*)$", line)
+            if not line.strip():
+                tk.Frame(row, bg=t["panel"], height=px(6)).pack()
+            elif item:
+                indent = f.measure(item.group(1))
+                tk.Label(row, text="•", font=f, bg=t["panel"], fg=fg).pack(side="left", anchor="n", padx=(indent, px(4)))
+                rest = max(px(80), wrap - indent - f.measure("•") - px(4))
+                tk.Label(row, text=item.group(2), font=f, bg=t["panel"], fg=fg, anchor="w", justify="left",
+                         wraplength=rest).pack(side="left", fill="x", expand=True, anchor="n")
+            else:
+                tk.Label(row, text=line, font=f, bg=t["panel"], fg=fg, anchor="w", justify="left",
+                         wraplength=wrap).pack(fill="x")
+        return box
+
     def button(self, parent, text: str, command, primary: bool = False) -> tk.Label:
         t, px = self.app.t, self.app.px
         bg = t["accent"] if primary else blend(t["panel"], t["text"], 0.08)
@@ -10265,8 +10379,10 @@ class UpdateCard(_Floating):
         tk.Frame(body, bg=t["panel"], width=px(300), height=1).pack()  # 최소 너비
         self.label(body, "새 버전이 나왔어요", "small", t["accent"] if t["accent"] != t["panel"] else t["text"])
         self.label(body, f"캘린더 위젯 {info['version']}", "big_bold", t["text"], pady=(px(2), 0))
-        self.label(body, f"지금 쓰는 버전은 {VERSION}이에요. 업데이트하면 위젯이 잠깐 닫혔다가 다시 켜져요.",
+        self.label(body, f"지금 쓰는 버전은 {VERSION}{josa_ieyo(VERSION)}. 업데이트하면 위젯이 잠깐 닫혔다가 다시 켜져요.",
                    "sub", t["muted"], wrap=px(320))
+        if info.get("notes"):
+            self.notes(body, clip_lines(info["notes"], 8), "sub", t["text"], px(320), pady=(px(6), 0))
         if info.get("page"):
             link = self.label(body, "무엇이 바뀌었는지 보기", "link", t["muted"], pady=(px(4), 0))
             link.config(cursor="hand2")
@@ -10280,6 +10396,37 @@ class UpdateCard(_Floating):
     def update_now(self) -> None:
         self.close()
         self.app.install_update(self.info)
+
+    def close(self) -> None:
+        self.destroy()
+        self.app.restack_toasts()
+
+
+class WhatsNewCard(_Floating):
+    """업데이트한 뒤 처음 켜질 때 '이번에 바뀐 점'을 보여 줘요 (GitHub 릴리스에 적은 글). 확인을 누를 때까지 떠 있어요."""
+
+    LIMIT = 16  # 이보다 길면 줄이고 GitHub에서 전체를 보게 해요
+
+    def __init__(self, app: App, version: str, notes: str, just_updated: bool = True):
+        super().__init__(app)
+        t, px = app.t, app.px
+        tk.Frame(self.card, bg=t["accent"], width=px(5)).pack(side="left", fill="y")
+        body = tk.Frame(self.card, bg=t["panel"])
+        body.pack(side="left", fill="both", expand=True, padx=px(16), pady=px(12))
+        tk.Frame(body, bg=t["panel"], width=px(320), height=1).pack()  # 최소 너비
+        head = f"새 버전 {version}{josa_ro(version)} 업데이트했어요" if just_updated else f"지금 쓰는 버전 {version}"
+        self.label(body, head, "small", t["accent"] if t["accent"] != t["panel"] else t["text"])
+        self.label(body, "이번에 바뀐 점", "big_bold", t["text"], pady=(px(2), px(6)))
+        self.notes(body, clip_lines(notes, self.LIMIT), "sub", t["text"], px(360))
+        row = tk.Frame(body, bg=t["panel"])
+        row.pack(fill="x", pady=(px(10), 0))
+        self.button(row, "확인", self.close, primary=True).pack(side="right")
+        if UPDATE_REPO and len(notes.splitlines()) > self.LIMIT:
+            page = f"https://github.com/{UPDATE_REPO}/releases/tag/v{version}"
+            link = tk.Label(row, text="전체 보기", font=app.fonts["link"], bg=t["panel"], fg=t["muted"], cursor="hand2")
+            link.pack(side="left")
+            link.bind("<Button-1>", lambda e: webbrowser.open(page))
+        self.deiconify()
 
     def close(self) -> None:
         self.destroy()
@@ -10562,8 +10709,17 @@ def selftest() -> int:
     assert (s.date(), s.hour, s.minute, e - s) == (date(2026, 12, 22), 14, 40, timedelta(minutes=50))
     trip = Event("수학여행", date(2026, 12, 21), date(2026, 12, 24), True, "학사일정", "#33B679")
     assert moved_event_times(trip, days=-7) == (date(2026, 12, 14), date(2026, 12, 17))
+    # 업데이트 뒤 '이번에 바뀐 점': 릴리스 글(마크다운)을 쉬운 글로
+    assert tidy_release_notes("## 바뀐 점\r\n- **끌어서** 옮기기\n  * [설명서](https://x.y/z) 보기\n\n\n\n"
+                              "**Full Changelog**: https://g/compare") == "• 끌어서 옮기기\n  • 설명서 보기"
+    assert tidy_release_notes("## 새 기능\n- 하나\n## 고친 점\n- 둘") == "새 기능\n• 하나\n고친 점\n• 둘"
+    assert clip_lines("a\nb\nc", 2) == "a\nb\n…" and clip_lines("a", 2) == "a"
+    assert [josa_ro(v) for v in ("2.1.4", "2.1.3", "2.1.10", "2.1.7")] == ["로", "으로", "으로", "로"]
+    assert [josa_ieyo(v) for v in ("2.1.4", "2.1.3", "2.2.0")] == ["예요", "이에요", "이에요"]
+    notes = f"{len(tidy_release_notes(RELEASE_NOTES).splitlines())} lines" if RELEASE_NOTES.strip() else "none"
     print(f"selftest ok: version {VERSION}, google login {'on' if GOOGLE_CLIENT_ID else 'off'}, "
-          f"updates {UPDATE_REPO or 'off'}, icon {'yes' if icon else 'no'}, drag-drop {dnd}, paste-image {paste}, "
+          f"updates {UPDATE_REPO or 'off'}, release notes {notes}, icon {'yes' if icon else 'no'}, "
+          f"drag-drop {dnd}, paste-image {paste}, "
           f"fonts {len([n for n in os.listdir(resource_path('assets', 'fonts')) if n.endswith('.ttf')]) if os.path.isdir(resource_path('assets', 'fonts')) else 0}, "
           f"{'system certificates' if truststore else 'certifi'}")
     return 0
