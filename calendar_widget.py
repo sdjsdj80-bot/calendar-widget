@@ -2081,6 +2081,15 @@ class CalendarService:
             self._apply_label(api, cid, eid, payload["color"],
                               ref.get("label_id", "") if cid == ref["calendar_id"] else "")
 
+    def move_google_event(self, ref: dict, start, end, all_day: bool, send: str = "none") -> None:
+        """끌어서 옮긴 일정의 날짜 · 시간만 바꿔요. 제목 · 설명 · 첨부 · 참석자는 그대로예요."""
+        api = self._google_api()
+        if api is None or not ref.get("event_id"):
+            raise SyncError("Google 계정으로 로그인해야 일정을 옮길 수 있어요.")
+        key = "date" if all_day else "dateTime"
+        body = {"start": {key: start.isoformat()}, "end": {key: end.isoformat()}}
+        api.patch_event(ref["calendar_id"], ref["event_id"], body, send)
+
     def delete_google_event(self, ref: dict) -> None:
         api = self._google_api()
         if api is None or not ref.get("event_id"):
@@ -3431,6 +3440,24 @@ def is_long(ev: Event) -> bool:
     return not ev.all_day and ev.end - ev.start >= timedelta(hours=24)
 
 
+DRAG_SNAP_MIN = 5  # 시간표에서 끌면 5분 단위로 맞춰요 (8:40 · 9:50 같은 교시 시각에도 놓을 수 있게)
+NO_DROP_CURSOR = "no" if IS_WINDOWS else "X_cursor"
+
+
+def moved_event_times(ev: Event, days: int = 0, day: date | None = None,
+                      minute: int | None = None) -> tuple:
+    """끌어서 옮긴 일정의 새 시작 · 끝. 날짜만 옮기면(days) 시각은 그대로, 시간표에 놓으면(day, minute)
+    그 시각에 시작해요. 길이는 언제나 그대로예요."""
+    if ev.all_day:
+        return ev.start + timedelta(days=days), ev.end + timedelta(days=days)
+    length = ev.end - ev.start
+    if minute is None:
+        start = datetime.combine(ev.start.date() + timedelta(days=days), ev.start.time()).astimezone()
+    else:
+        start = datetime.combine(day, dt_time(minute // 60, minute % 60)).astimezone()
+    return start, start + length
+
+
 def uptime_minutes() -> float:
     try:
         if IS_WINDOWS:
@@ -3728,6 +3755,10 @@ class App(tk.Tk):
         self._grid_cols = (0, 1.0)
         self._tag_n = 0
         self.event_card = None
+        self._press = None              # 일정 · 할 일을 누른 채 끄는 동안의 상태
+        self._drag_scroll_job = None
+        self._tl_spans: dict = {}       # 시간표 블록 태그 → (시작 분, 끝 분)
+        self._tl_area = (0.0, 1.0)      # 시간표에서 블록이 놓이는 x 위치와 너비
         self.notified: set = set()
         self.toasts: list = []
         self.summary_win = None
@@ -4154,6 +4185,7 @@ class App(tk.Tk):
         self.grid_cv.bind("<Configure>", lambda e: self.render_soon(60))
         self.grid_cv.bind("<Button-1>", self._grid_click)
         self.grid_cv.bind("<Double-Button-1>", self._grid_double)
+        self._bind_drag(self.grid_cv)
         self.grid_cv.bind("<MouseWheel>", lambda e: self.shift_weeks(-1 if e.delta > 0 else 1))
         self.grid_cv.bind("<Button-4>", lambda e: self.shift_weeks(-1))
         self.grid_cv.bind("<Button-5>", lambda e: self.shift_weeks(1))
@@ -4201,14 +4233,15 @@ class App(tk.Tk):
         self.allday_cv = tk.Canvas(left, bg=bg, highlightthickness=0, bd=0, height=1)
         self.allday_cv.pack(fill="x", padx=(px(14), px(8)))
         self.allday_cv.bind("<Configure>", lambda e: self.render_soon(60))
+        self._bind_drag(self.allday_cv)
         self.time_cv = tk.Canvas(left, bg=bg, highlightthickness=0, bd=0, height=1)
         self.time_cv.pack(fill="both", expand=True, padx=(px(4), px(6)), pady=(px(6), px(6)))
         self.time_cv.bind("<Configure>", lambda e: self.render_soon(60))
-        self.time_cv.bind("<MouseWheel>",
-                          lambda e: self.time_cv.yview_scroll(-1 if e.delta > 0 else 1, "units"))
-        self.time_cv.bind("<Button-4>", lambda e: self.time_cv.yview_scroll(-1, "units"))
-        self.time_cv.bind("<Button-5>", lambda e: self.time_cv.yview_scroll(1, "units"))
+        self.time_cv.bind("<MouseWheel>", lambda e: self._scroll_timeline(-1 if e.delta > 0 else 1))
+        self.time_cv.bind("<Button-4>", lambda e: self._scroll_timeline(-1))
+        self.time_cv.bind("<Button-5>", lambda e: self._scroll_timeline(1))
         self.time_cv.bind("<Double-Button-1>", self._timeline_double)
+        self._bind_drag(self.time_cv)
         tk.Frame(body, bg=t["line"], width=1).grid(row=0, column=1, sticky="ns", pady=(px(6), px(8)))
         self.todo_box = tk.Frame(body, bg=bg)  # 오른쪽: 할 일
         self.todo_box.grid(row=0, column=2, sticky="nsew", padx=(px(12), px(14)), pady=(0, px(8)))
@@ -5844,6 +5877,9 @@ class App(tk.Tk):
         return None
 
     def _grid_click(self, e) -> None:
+        p = self._press
+        if p is not None and p["cv"] is self.grid_cv and p["time"] == e.time:
+            return  # 일정 · 할 일을 눌렀어요: 끌면 옮기고, 그냥 떼면 그때 날짜를 골라요
         d = self._cell_at(e.x, e.y)
         if d:
             self.select_date(d)
@@ -6131,10 +6167,367 @@ class App(tk.Tk):
         self.event_card = EventCard(self, ev)
 
     def _bind_event(self, cv: tk.Canvas, tag: str, ev: Event) -> None:
-        cv.tag_bind(tag, "<Button-1>", lambda e, ev=ev: self.show_event(ev))
+        cv.addtag_withtag(self._drag_tag("event", ev), tag)  # 여러 줄에 걸친 막대도 한꺼번에 숨기려고
+        cv.tag_bind(tag, "<Button-1>", lambda e, ev=ev: self._drag_press(e, cv, tag, "event", ev))
         cv.tag_bind(tag, "<Double-Button-1>", lambda e, ev=ev: self._event_double(ev))
         cv.tag_bind(tag, "<Enter>", lambda e: cv.config(cursor="hand2"))
         cv.tag_bind(tag, "<Leave>", lambda e: cv.config(cursor=""))
+
+    # ── 끌어서 옮기기 ──
+    # 일정 · 할 일을 누르면 바로 열지 않고 기다려요. 끌면 놓을 자리를 미리 보여 주고, 놓으면 옮겨요.
+    # 끌지 않고 떼면 예전처럼 일정 카드나 할 일 창을 열어요.
+    @staticmethod
+    def _drag_tag(kind: str, obj) -> str:
+        """한 일정(또는 할 일)의 그림 조각을 모두 묶는 태그"""
+        return f"ev{id(obj)}" if kind == "event" else f"td{obj['id']}"
+
+    def _bind_drag(self, cv: tk.Canvas) -> None:
+        cv.bind("<B1-Motion>", self._drag_motion)
+        cv.bind("<ButtonRelease-1>", self._drag_release)
+
+    def _scroll_timeline(self, step: int) -> None:
+        self.time_cv.yview_scroll(step, "units")
+        self._drag_redraw()
+
+    def _drag_press(self, e, cv: tk.Canvas, tag: str, kind: str, obj) -> None:
+        grab = self._cell_at(e.x, e.y) if cv is self.grid_cv else self.selected
+        grab_min = 0.0  # 시간표 블록의 윗변에서 몇 분 아래를 잡았는지
+        span = self._tl_spans.get(tag) if cv is self.time_cv else None
+        if span and getattr(self, "_hour_h", 0):
+            grab_min = cv.canvasy(e.y) / self._hour_h * 60 - span[0]
+        self._press = {"cv": cv, "kind": kind, "obj": obj, "x": e.x_root, "y": e.y_root,
+                       "last": (e.x_root, e.y_root), "time": e.time, "grab": grab, "grab_min": grab_min,
+                       "src_tag": self._drag_tag(kind, obj), "dragging": False, "why": "", "target": None}
+
+    def _drag_motion(self, e) -> None:
+        p = self._press
+        if p is None:
+            return
+        p["last"] = (e.x_root, e.y_root)
+        if not p["dragging"]:
+            near = max(4, self.px(5))
+            if abs(e.x_root - p["x"]) < near and abs(e.y_root - p["y"]) < near:
+                return  # 손이 조금 떨린 것은 그냥 누른 것으로 봐요
+            p["dragging"] = True
+            p["why"] = self._drag_block_reason(p)
+            if self.event_card is not None and self.event_card.winfo_exists():
+                self.event_card.destroy()
+        self._drag_update()
+
+    def _drag_redraw(self) -> None:
+        if self._press is not None and self._press["dragging"]:
+            self._drag_update()
+
+    def _drag_block_reason(self, p) -> str:
+        """옮길 수 없는 까닭 (옮길 수 있으면 빈 글자)"""
+        if p["kind"] != "event":
+            return ""
+        ev = p["obj"]
+        ref = ev.ref or {}
+        if ev.kind != "event":
+            return "공휴일은 옮길 수 없어요."
+        if ev.source == "Google" and ref.get("event_id"):
+            return "" if ref.get("editable") else "다른 사람이 초대한 일정이라 옮길 수 없어요."
+        if ev.source == "Google":
+            return "연결 코드 방식에서는 일정을 옮길 수 없어요. 설정 → Google에서 로그인해 주세요."
+        if ev.source == "iCloud":
+            return "iCloud 일정은 아이폰이나 Mac의 캘린더에서 옮겨 주세요."
+        return "구독한 캘린더의 일정은 옮길 수 없어요."
+
+    def _drag_length(self, p) -> int:
+        """옮기는 것의 길이(분). 끝 시간이 없는 할 일은 0"""
+        if p["kind"] == "event":
+            ev = p["obj"]
+            return max(0, int((ev.end - ev.start).total_seconds() // 60))
+        item = p["obj"]
+        at, until = parse_time(str(item.get("time") or "")), parse_time(str(item.get("end_time") or ""))
+        if at and until and until > at:
+            return (until.hour * 60 + until.minute) - (at.hour * 60 + at.minute)
+        return 0
+
+    def _drag_can_time(self, p) -> bool:
+        """시간표에 놓을 수 있는지: 시간 일정과 할 일만 (종일 · 여러 날 일정은 달력 칸에만)"""
+        if p["kind"] == "todo":
+            return True
+        ev = p["obj"]
+        return not ev.all_day and not is_long(ev)
+
+    def _drag_minute(self, p, y_root: int) -> int:
+        """시간표에서 새 시작 시각 (자정부터 몇 분, 5분 단위). 그날 안에서 끝나게 맞춰요."""
+        cv = self.time_cv
+        y = cv.canvasy(y_root - cv.winfo_rooty())
+        start = y / self._hour_h * 60 - (p["grab_min"] if p["cv"] is cv else 0)
+        m = int(round(start / DRAG_SNAP_MIN)) * DRAG_SNAP_MIN
+        length = self._drag_length(p)
+        hi = (23 * 60 + 55 - length) if p["kind"] == "todo" else (24 * 60 - max(length, DRAG_SNAP_MIN))
+        hi = max(0, hi // DRAG_SNAP_MIN * DRAG_SNAP_MIN)
+        return max(0, min(hi, m))
+
+    def _drag_update(self) -> None:
+        """포인터가 가리키는 곳에 놓을 자리를 미리 보여 줘요."""
+        p = self._press
+        if p is None:
+            return
+        xr, yr = p["last"]
+        for cv in (self.grid_cv, self.time_cv):
+            cv.delete("drag")
+        try:
+            over = self.winfo_containing(xr, yr)
+        except (KeyError, tk.TclError):
+            over = None
+        target = None
+        if not p["why"]:
+            if over is self.grid_cv:
+                d = self._cell_at(xr - over.winfo_rootx(), yr - over.winfo_rooty())
+                if d:
+                    target = ("day", d)
+            elif over is self.time_cv and self._drag_can_time(p) and getattr(self, "_hour_h", 0):
+                target = ("time", self._drag_minute(p, yr))
+        p["target"] = target
+        try:  # 놓을 자리가 보이는 동안에는 원래 자리를 비워 둬요
+            p["cv"].itemconfigure(p["src_tag"], state="hidden" if target else "normal")
+        except tk.TclError:
+            pass
+        if target and target[0] == "day":
+            self._drag_draw_day(p, target[1])
+        elif target:
+            self._drag_draw_time(p, target[1])
+            self._drag_edge_check(yr)
+        cursor = "fleur" if target else NO_DROP_CURSOR
+        for cv in (self.grid_cv, self.time_cv, self.allday_cv):
+            if cv is p["cv"] or cv is over:
+                cv.config(cursor=cursor)
+
+    def _drag_edge_check(self, y_root: int) -> None:
+        """시간표 위 · 아래 가장자리에 대고 있으면 천천히 굴려서 이른 아침 · 저녁에도 놓을 수 있게 해요."""
+        if self._drag_scroll_job is not None:
+            return
+        cv, edge = self.time_cv, self.px(26)
+        y = y_root - cv.winfo_rooty()
+        if y < edge or y > cv.winfo_height() - edge:
+            self._drag_scroll_job = self.after(140, self._drag_edge_scroll)
+
+    def _drag_edge_scroll(self) -> None:
+        self._drag_scroll_job = None
+        p = self._press
+        if p is None or not p["dragging"] or not p["target"] or p["target"][0] != "time":
+            return
+        cv, edge = self.time_cv, self.px(26)
+        y = p["last"][1] - cv.winfo_rooty()
+        step = -1 if y < edge else 1 if y > cv.winfo_height() - edge else 0
+        top, bottom = cv.yview()
+        if (step < 0 and top > 0) or (step > 0 and bottom < 1):
+            cv.yview_scroll(step, "units")
+            self._drag_update()
+
+    def _drag_look(self, p) -> tuple:
+        """미리보기에 쓸 색과 제목"""
+        if p["kind"] == "event":
+            return p["obj"].color, p["obj"].title
+        item = p["obj"]
+        return (todo_hex(item.get("color", "")) or TASK_BLUE,
+                next(iter(str(item.get("text") or "").splitlines()), ""))
+
+    def _drag_draw_day(self, p, d: date) -> None:
+        """달력에서 놓일 칸(여러 날 일정이면 그 기간 전체)을 테두리로 감싸고, 맨 윗줄에 미리보기를 그려요."""
+        cv, t, f, px = self.grid_cv, self.t, self.fonts, self.px
+        wk_w, col_w = self._grid_cols
+        gap = max(2, px(3))
+        line_h = f["event"].metrics("linespace") + px(5)
+        header_h = f["day"].metrics("linespace") + px(14)
+        color, label = self._drag_look(p)
+        if p["kind"] == "event":
+            ev = p["obj"]
+            start, end = moved_event_times(ev, days=(d - p["grab"]).days)
+            if ev.all_day:
+                first, last = start, end - timedelta(days=1)
+            elif is_long(ev):
+                first, last = start.date(), (end - timedelta(microseconds=1)).date()
+            else:
+                first = last = start.date()
+                label = f"{start.hour}:{start.minute:02d} {label}"
+        else:
+            first = last = d
+            at = parse_time(str(p["obj"].get("time") or ""))
+            if at:
+                label = f"{at.hour}:{at.minute:02d} {label}"
+        last = max(first, last)
+        inset = gap / 2 + 1
+        # 미리보기 줄은 포인터 높이를 따라가요 (칸의 윗줄 일정을 가리지 않게)
+        py = p["last"][1] - cv.winfo_rooty()
+        row = next(((y0, y1) for y0, y1, kind, _ in self._row_geom if kind == "week" and y0 <= py < y1), None)
+        off = header_h
+        if row:
+            off = min(max(py - row[0] - line_h / 2, header_h), row[1] - row[0] - gap - line_h)
+        shadow, s = blend("#000000", t["cell"], 0.8), max(1, px(2))
+        for y0, y1, kind, days in self._row_geom:
+            if kind != "week":
+                continue
+            cols = [c for c, day in enumerate(days) if day and first <= day <= last]
+            if not cols:
+                continue
+            x0, x1 = wk_w + cols[0] * col_w, wk_w + (cols[-1] + 1) * col_w
+            round_outline(cv, x0 + inset, y0 + inset, x1 - inset, y1 - inset, px(7), color, max(2, px(2)),
+                          tags=("drag",))
+            if off < header_h:
+                continue  # 칸이 너무 낮아요: 테두리만
+            by = y0 + off
+            round_rect(cv, x0 + px(6) + s, by + px(1) + s, x1 - px(6) + s, by + line_h - px(1) + s, px(4),
+                       fill=shadow, outline="", tags=("drag",))
+            round_rect(cv, x0 + px(6), by + px(1), x1 - px(6), by + line_h - px(1), px(4),
+                       fill=blend(color, t["cell"], 0.5), outline="", tags=("drag",))
+            cv.create_text(x0 + px(12), by + line_h / 2, text=self.fit(label, f["event"], x1 - x0 - px(20)),
+                           anchor="w", font=f["event"], fill=t["text"], tags=("drag",))
+
+    def _drag_draw_time(self, p, minute: int) -> None:
+        """시간표에서 놓일 자리에 블록을 그리고, 바뀔 시각을 굵게 보여 줘요."""
+        cv, t, f, px = self.time_cv, self.t, self.fonts, self.px
+        hour_h = self._hour_h
+        ax, aw = self._tl_area
+        color, title = self._drag_look(p)
+        length = self._drag_length(p)
+        min_show = (f["event_bold"].metrics("linespace") + px(8)) / hour_h * 60
+        show = max(length or 30, 25, min_show)
+        x0, x1 = ax + 1, ax + aw - px(2)
+        y0, y1 = minute / 60 * hour_h + 1, (minute + show) / 60 * hour_h - 1
+        s = max(1, px(2))
+        round_rect(cv, x0 + s, y0 + s, x1 + s, y1 + s, px(6), fill=blend("#000000", t["panel"], 0.8), outline="",
+                   tags=("drag",))
+        round_rect(cv, x0, y0, x1, y1, px(6), fill=blend(color, t["panel"], 0.5), outline="", tags=("drag",))
+        round_outline(cv, x0, y0, x1, y1, px(6), color, max(1, px(1.5)), tags=("drag",))
+        start = datetime.combine(self.selected, dt_time(minute // 60, minute % 60))
+        when = fmt_time(start)
+        if p["kind"] == "event" or length:
+            end = start + timedelta(minutes=length)
+            end_text = fmt_time(end)
+            if end.date() == start.date() and (end.hour < 12) == (start.hour < 12):
+                end_text = end_text.split(" ", 1)[1]  # 오전 10:40 ~ 11:30 (같은 오전 · 오후는 한 번만)
+            when += " ~ " + end_text
+        bold, small = f["event_bold"], f["small"]
+        ty = y0 + px(3)
+        if ty + bold.metrics("linespace") + small.metrics("linespace") > y1 - px(1):
+            lines = ((f"{when}  {title}", bold),)  # 짧은 블록: 바뀔 시각을 앞에 두고 한 줄로
+        else:
+            lines = ((when, bold), (title, small))
+        for text, font in lines:
+            cv.create_text(x0 + px(8), ty, text=self.fit(text, font, x1 - x0 - px(12)), anchor="nw", font=font,
+                           fill=t["text"], tags=("drag",))
+            ty += font.metrics("linespace")
+
+    def _drag_clear(self) -> None:
+        if self._drag_scroll_job is not None:
+            try:
+                self.after_cancel(self._drag_scroll_job)
+            except tk.TclError:
+                pass
+            self._drag_scroll_job = None
+        for cv in (self.grid_cv, self.time_cv, self.allday_cv):
+            try:
+                cv.delete("drag")
+                cv.config(cursor="")
+            except tk.TclError:
+                pass
+
+    def _drag_release(self, e) -> None:
+        p, self._press = self._press, None
+        if p is None:
+            return
+        self._drag_clear()
+        if not p["dragging"]:  # 끌지 않고 뗐어요: 예전처럼 날짜를 고르고 열어요
+            if p["cv"] is self.grid_cv and p["grab"]:
+                self.select_date(p["grab"])
+            if p["kind"] == "event":
+                self.show_event(p["obj"])
+            else:
+                self.after(1, lambda it=p["obj"]: self.open_todo(it))
+            return
+        target = p["target"]
+        if p["why"] or target is None:  # 옮길 수 없거나 달력 밖에 놓았어요: 그대로 둬요
+            if p["why"]:
+                self.show_flash(p["why"])
+            self.render()
+            return
+        if p["kind"] == "event":
+            self._drop_event(p, target)
+        else:
+            self._drop_todo(p, target)
+
+    def _drop_event(self, p, target) -> None:
+        ev = p["obj"]
+        if target[0] == "day":
+            start, end = moved_event_times(ev, days=(target[1] - p["grab"]).days)
+        else:
+            start, end = moved_event_times(ev, day=self.selected, minute=target[1])
+        if start == ev.start:
+            self.render()
+            return
+        ref = dict(ev.ref or {})
+        send = "none"
+        guests = [a for a in ref.get("attendees_raw") or []
+                  if not (a.get("self") or a.get("organizer") or a.get("resource"))]
+        if guests:  # Google 캘린더처럼 참석자에게 알릴지 물어봐요
+            self.render()
+            answer = messagebox.askyesnocancel(
+                APP_TITLE, f"'{ev.title}' 일정의 참석자 {len(guests)}명에게\n바뀐 날짜 · 시간을 메일로 알릴까요?",
+                parent=self.host)
+            if answer is None:
+                return
+            send = "all" if answer else "none"
+        live = next((x for x in self.events if x is ev), None) or next(
+            (x for x in self.events if (x.ref or {}).get("event_id") == ref.get("event_id")
+             and (x.ref or {}).get("calendar_id") == ref.get("calendar_id")), ev)
+        old = (live.start, live.end)
+        live.start, live.end = start, end  # 답을 기다리지 않고 바로 옮겨 보여 줘요
+        self._index_events()
+        if target[0] == "day":
+            self.select_date(target[1])
+        else:
+            self.render()
+        self.show_flash("옮기는 중…")
+
+        def done(_res, err) -> None:
+            if err is not None:
+                if (live.start, live.end) == (start, end):  # 그사이 다시 옮기지 않았으면 원래 자리로
+                    live.start, live.end = old
+                    self._index_events()
+                    self.render()
+                msg = str(err) if isinstance(err, SyncError) else f"연결 문제: {err}"
+                messagebox.showerror(APP_TITLE, f"'{ev.title}' 일정을 옮기지 못했어요.\n{msg}", parent=self.host)
+                return
+            self.show_flash("반복 일정이라 이 날 일정만 옮겼어요" if ref.get("recurring") else "일정을 옮겼어요")
+            self.ensure_data(force=True)
+
+        self.worker.submit(self.service.move_google_event, ref, start, end, ev.all_day, send, callback=done)
+
+    def _drop_todo(self, p, target) -> None:
+        item = self.todos.get(p["obj"]["id"])
+        if item is None:
+            self.render()
+            return
+        at = parse_time(str(item.get("time") or ""))
+        until = parse_time(str(item.get("end_time") or ""))
+        if target[0] == "day":
+            due = target[1]
+            if due == p["grab"]:
+                self.render()
+                return
+        else:
+            due, m = self.selected, target[1]
+            length = self._drag_length(p)
+            new_at = dt_time(m // 60, m % 60)
+            if new_at == at and item.get("due") == due.isoformat():
+                self.render()
+                return
+            at = new_at
+            until = (datetime.combine(due, at) + timedelta(minutes=length)).time() if length else None
+        extra = {"end_time": f"{until.hour:02d}:{until.minute:02d}" if at and until and until > at else "",
+                 "deadline": item.get("deadline") or ""}
+        self.update_todo(item["id"], item["text"], due, item.get("color"), at, extra)
+        if target[0] == "day":
+            self.select_date(due)
+        else:
+            self.render()
+        self.show_flash("할 일을 옮겼어요")
 
     # ── 그리기 ──
     def render_soon(self, delay: int = 30) -> None:
@@ -6154,6 +6547,7 @@ class App(tk.Tk):
             self.render_grid()
             self.render_side()
             self.render_status()
+            self._drag_redraw()  # 끄는 중에 다시 그려도(동기화 · 휠로 주 넘기기) 미리보기를 이어 가요
         except tk.TclError:
             log_error("그리기 오류\n" + traceback.format_exc())
 
@@ -6431,8 +6825,9 @@ class App(tk.Tk):
                                                                 else t["text"]), tags=(text_tag,))
         action = self.reopen_todo if done else self.complete_todo
         cv.tag_bind(box_tag, "<Button-1>", lambda e, i=item["id"]: self.after(1, lambda: action(i)))
-        cv.tag_bind(text_tag, "<Button-1>", lambda e, it=item: self.after(1, lambda: self.open_todo(it)))
+        cv.tag_bind(text_tag, "<Button-1>", lambda e, it=item: self._drag_press(e, cv, text_tag, "todo", it))
         for tag in (box_tag, text_tag):
+            cv.addtag_withtag(self._drag_tag("todo", item), tag)
             cv.tag_bind(tag, "<Double-Button-1>", lambda e: setattr(self, "_event_dbl", True))
             cv.tag_bind(tag, "<Button-3>", lambda e, i=item["id"], dn=done:
                         (setattr(self, "_menu_handled", True), self._todo_menu(e, i, dn)))
@@ -6578,11 +6973,13 @@ class App(tk.Tk):
             em = until.hour * 60 + until.minute if until and until > at else sm + 30
             items.append((sm, max(em, sm + max(25, min_minutes)), ("todo", item)))
         area_x0, area_w = gutter + px(4), W - gutter - px(6)
+        self._tl_area, self._tl_spans = (area_x0, area_w), {}
         now = datetime.now().astimezone()
         for i, (col, ncols, sm, em, ev) in enumerate(layout_columns(items)):
             x0 = area_x0 + col * area_w / ncols + 1
             x1 = area_x0 + (col + 1) * area_w / ncols - px(2)
             y0, y1 = sm / 60 * hour_h + 1, em / 60 * hour_h - 1
+            self._tl_spans[f"t{i}"] = (sm, em)
             if isinstance(ev, tuple):
                 self._draw_timeline_task(cv, ev[1], x0, x1, y0, y1, f"t{i}")
                 continue
@@ -6644,8 +7041,10 @@ class App(tk.Tk):
             ty += lh
         action = self.reopen_todo if done else self.complete_todo
         cv.tag_bind(box_tag, "<Button-1>", lambda e, i=item["id"]: self.after(1, lambda: action(i)))
-        cv.tag_bind(tag, "<Button-1>", lambda e, it=item: self.after(1, lambda: self.open_todo(it)))
+        cv.tag_bind(tag, "<Button-1>", lambda e, it=item: self._drag_press(e, cv, tag, "todo", it))
         for tg in (tag, box_tag):
+            cv.addtag_withtag(self._drag_tag("todo", item), tg)
+            cv.tag_bind(tg, "<Double-Button-1>", lambda e: setattr(self, "_event_dbl", True))  # 새 일정 창이 뜨지 않게
             cv.tag_bind(tg, "<Enter>", lambda e: cv.config(cursor="hand2"))
             cv.tag_bind(tg, "<Leave>", lambda e: cv.config(cursor=""))
 
@@ -10154,6 +10553,15 @@ def selftest() -> int:
     except Exception:
         paste = "no"
     assert URL_ONLY.fullmatch("https://example.com/a.png\n") and not URL_ONLY.fullmatch("회의 https://x")
+    # 끌어서 옮기기: 날짜만 옮기면 시각 · 길이 그대로, 시간표에 놓으면 그 시각에서 시작
+    s9 = datetime(2026, 12, 21, 9, 10).astimezone()
+    timed = Event("회의", s9, s9 + timedelta(minutes=50), False, "개인", "#039BE5")
+    s, e = moved_event_times(timed, days=2)
+    assert (s.date(), s.hour, s.minute, e - s) == (date(2026, 12, 23), 9, 10, timedelta(minutes=50))
+    s, e = moved_event_times(timed, day=date(2026, 12, 22), minute=14 * 60 + 40)
+    assert (s.date(), s.hour, s.minute, e - s) == (date(2026, 12, 22), 14, 40, timedelta(minutes=50))
+    trip = Event("수학여행", date(2026, 12, 21), date(2026, 12, 24), True, "학사일정", "#33B679")
+    assert moved_event_times(trip, days=-7) == (date(2026, 12, 14), date(2026, 12, 17))
     print(f"selftest ok: version {VERSION}, google login {'on' if GOOGLE_CLIENT_ID else 'off'}, "
           f"updates {UPDATE_REPO or 'off'}, icon {'yes' if icon else 'no'}, drag-drop {dnd}, paste-image {paste}, "
           f"fonts {len([n for n in os.listdir(resource_path('assets', 'fonts')) if n.endswith('.ttf')]) if os.path.isdir(resource_path('assets', 'fonts')) else 0}, "
